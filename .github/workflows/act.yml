@@ -1,0 +1,100 @@
+# 試験用の App として PR を操作する。検証のためだけのもので、検証が終わったらリポジトリごと消す。
+name: act
+
+on:
+  workflow_dispatch:
+    inputs:
+      app:
+        description: どの App として動くか
+        type: choice
+        options: [impl, review]
+        required: true
+      op:
+        description: 操作
+        type: choice
+        options: [status, create-pr, push, approve, merge]
+        required: true
+      pr:
+        description: PR の番号(create-pr 以外)
+        required: false
+        default: ""
+      sha:
+        description: approve の commit_id、merge の sha(空なら付けない)
+        required: false
+        default: ""
+      path:
+        description: create-pr と push で書くファイルのパス
+        required: false
+        default: "notes/sample.txt"
+
+permissions: {}
+
+env:
+  IMPL_CLIENT_ID: "Iv23lih7Wm4mg06BY6cC"
+  REVIEW_CLIENT_ID: "Iv23libk10OHMlH56mlt"
+
+jobs:
+  act:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: impl の token
+        if: inputs.app == 'impl'
+        id: impl
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ env.IMPL_CLIENT_ID }}
+          private-key: ${{ secrets.IMPL_APP_PRIVATE_KEY }}
+      - name: review の token
+        if: inputs.app == 'review'
+        id: review
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ env.REVIEW_CLIENT_ID }}
+          private-key: ${{ secrets.REVIEW_APP_PRIVATE_KEY }}
+      - name: 操作
+        env:
+          GH_TOKEN: ${{ steps.impl.outputs.token || steps.review.outputs.token }}
+          REPO: ${{ github.repository }}
+          OP: ${{ inputs.op }}
+          PR: ${{ inputs.pr }}
+          SHA: ${{ inputs.sha }}
+          FILE_PATH: ${{ inputs.path }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -uo pipefail
+          call() { echo "::group::$*"; gh api -i "$@"; rc=$?; echo; echo "::endgroup::"; echo "exit=$rc"; return 0; }
+          put_file() { # branch
+            local branch=$1 cur
+            cur=$(gh api "repos/$REPO/contents/$FILE_PATH?ref=$branch" --jq .sha 2>/dev/null || true)
+            local args=(-X PUT "repos/$REPO/contents/$FILE_PATH" -f message="test: $OP by run $RUN_ID" -f branch="$branch" -f content="$(printf 'run %s\n' "$RUN_ID" | base64 -w0)")
+            [ -n "$cur" ] && args+=(-f sha="$cur")
+            call "${args[@]}"
+          }
+          case "$OP" in
+            status)
+              gh api "repos/$REPO/pulls/$PR" --jq '{head: .head.sha, user: .user.login, mergeable, mergeable_state}'
+              gh api "repos/$REPO/pulls/$PR/reviews" --jq '.[] | {user: .user.login, state, commit_id}'
+              ;;
+            create-pr)
+              branch="test/$RUN_ID"
+              base=$(gh api "repos/$REPO/git/ref/heads/main" --jq .object.sha)
+              call -X POST "repos/$REPO/git/refs" -f ref="refs/heads/$branch" -f sha="$base"
+              put_file "$branch"
+              call -X POST "repos/$REPO/pulls" -f title="test: $RUN_ID" -f head="$branch" -f base=main -f body="verification"
+              ;;
+            push)
+              branch=$(gh api "repos/$REPO/pulls/$PR" --jq .head.ref)
+              put_file "$branch"
+              ;;
+            approve)
+              args=(-X POST "repos/$REPO/pulls/$PR/reviews" -f event=APPROVE -f body="approve by $RUN_ID")
+              [ -n "$SHA" ] && args+=(-f commit_id="$SHA")
+              call "${args[@]}"
+              ;;
+            merge)
+              args=(-X PUT "repos/$REPO/pulls/$PR/merge" -f merge_method=squash)
+              [ -n "$SHA" ] && args+=(-f sha="$SHA")
+              call "${args[@]}"
+              ;;
+          esac
